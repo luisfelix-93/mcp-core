@@ -1,0 +1,44 @@
+# Binaries for programs and plugins
+mcp-server
+mcp-server.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+coverage.html
+
+# Go workspace file
+go.work
+go.work.sum
+
+# Environment & Local Secrets
+.env
+.env.*
+!.env.example
+!.env.local.example
+config.yaml
+config.local.yaml
+*.pem
+*.key
+
+# Logs & Temporary files
+*.log
+/logs/
+/tmp/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

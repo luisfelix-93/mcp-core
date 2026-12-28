@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.vscode
+vendor/
+node_modules/
+*.test
+*.out
+cover.out
+bin/
+mcp-server
