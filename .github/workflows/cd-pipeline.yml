@@ -1,0 +1,258 @@
+name: CD - Test, Security, Release & Docker Hub
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+
+permissions: {}
+
+concurrency:
+  group: cd-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test-suite:
+    name: Post-Merge Test Suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests with race detector and coverage
+        run: go test -race -timeout 120s -coverprofile=coverage.out ./...
+
+      - name: Display coverage summary
+        run: go tool cover -func=coverage.out | tail -n 1
+
+      - name: Verify build
+        run: |
+          go build -o mcp-server ./cmd/mcp-server
+          rm -f mcp-server
+
+  vulnerability-scan:
+    name: Vulnerability Scan (Non-Blocking)
+    needs: test-suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build local Docker image for scanning
+        continue-on-error: true
+        run: docker build -t mcp-core:scan .
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        continue-on-error: true
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'json'
+          output: 'trivy-fs.json'
+          severity: 'MEDIUM,HIGH,CRITICAL'
+          exit-code: '0'
+          ignore-unfixed: false
+
+      - name: Run Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        continue-on-error: true
+        with:
+          scan-type: 'image'
+          image-ref: 'mcp-core:scan'
+          format: 'json'
+          output: 'trivy-image.json'
+          severity: 'MEDIUM,HIGH,CRITICAL'
+          exit-code: '0'
+          ignore-unfixed: false
+
+      - name: Run govulncheck
+        continue-on-error: true
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck -json ./... > govulncheck.json || true
+
+      - name: Create GitHub Issues for vulnerabilities
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          TRIVY_FS_REPORT: trivy-fs.json
+          TRIVY_IMAGE_REPORT: trivy-image.json
+          GOVULNCHECK_REPORT: govulncheck.json
+        run: node .github/scripts/create_vuln_issues.mjs
+
+      - name: Upload vulnerability scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulnerability-reports-${{ github.ref_name }}-${{ github.run_id }}
+          path: |
+            trivy-fs.json
+            trivy-image.json
+            govulncheck.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  release-semver:
+    name: SemVer Tag & Release Notes
+    needs:
+      - test-suite
+      - vulnerability-scan
+    if: always() && needs.test-suite.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.semver.outputs.tag }}
+      version: ${{ steps.semver.outputs.version }}
+      is_prerelease: ${{ steps.semver.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Compute SemVer version and generate release notes
+        id: semver
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: node .github/scripts/semver_release.mjs
+
+      - name: Create and push SemVer tag
+        env:
+          TAG: ${{ steps.semver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists, skipping creation."
+          else
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.semver.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.semver.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists, skipping creation."
+          elif [ "${IS_PRERELEASE}" = "true" ]; then
+            gh release create "${TAG}" --title "Release ${TAG}" --notes-file release-notes.md --prerelease
+          else
+            gh release create "${TAG}" --title "Release ${TAG}" --notes-file release-notes.md
+          fi
+
+  docker-publish:
+    name: Build & Push Docker Hub Image
+    needs: release-semver
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute Docker image tags
+        id: tags
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          RELEASE_TAG: ${{ needs.release-semver.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release-semver.outputs.version }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME}" ]; then
+            echo "::error::DOCKERHUB_USERNAME secret is required."
+            exit 1
+          fi
+          OWNER="$(printf '%s' "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "${OWNER}" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then
+            echo "::error::DOCKERHUB_USERNAME contains invalid characters for a Docker Hub namespace."
+            exit 1
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid RELEASE_TAG format."
+            exit 1
+          fi
+          if [[ ! "${RELEASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid RELEASE_VERSION format."
+            exit 1
+          fi
+          REPO="${OWNER}/mcp-core"
+          DELIM="EOF_$(openssl rand -hex 12)"
+          {
+            echo "tags<<${DELIM}"
+            echo "${REPO}:${RELEASE_TAG}"
+            echo "${REPO}:${RELEASE_VERSION}"
+            if [ "${BRANCH_NAME}" = "main" ]; then
+              echo "${REPO}:latest"
+            elif [ "${BRANCH_NAME}" = "dev" ]; then
+              echo "${REPO}:dev"
+            fi
+            echo "${DELIM}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.title=mcp-core
+            org.opencontainers.image.version=${{ needs.release-semver.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}

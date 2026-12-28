@@ -18,11 +18,20 @@ FROM alpine:latest
 
 WORKDIR /app
 
-# Certificados para chamadas HTTPS
-RUN apk --no-cache add ca-certificates
+# Certificados para chamadas HTTPS e usuário não-root (menor privilégio)
+RUN apk --no-cache add ca-certificates && \
+    addgroup -S appgroup && \
+    adduser -S appuser -G appgroup
 
-# Copia o binário do builder stage
-COPY --from=builder /app/mcp-server .
+# Copia o binário do builder stage com permissão de execução e dono adequado
+COPY --from=builder /app/mcp-server /app/mcp-server
+RUN chown appuser:appgroup /app/mcp-server && chmod 755 /app/mcp-server
+
+# Executa como usuário não-root
+USER appuser
+
+# Porta exposta (informativo)
+EXPOSE 7000
 
 # Executa a aplicação
 ENTRYPOINT ["./mcp-server"]
