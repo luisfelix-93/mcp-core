@@ -5,7 +5,7 @@ Este documento rastreia a execução do plano `docs/PLAN-local-mcp-core.md` — 
 ---
 
 ## Fase 1: Autenticação & Configuração Local (`localauth`) — `P0`
-- [ ] **TASK-1.1:** Garantir dependência `gopkg.in/yaml.v3` no `mcp-core/go.mod`
+- [x] **TASK-1.1:** Garantir dependência `gopkg.in/yaml.v3` no `mcp-core/go.mod`
 - [ ] **TASK-1.2:** Criar `LocalConfigAuthenticator` (`internal/infrastructure/localauth/authenticator.go`) implementando `domain.Authenticator` (leitura de `config.yaml` com expansão `os.ExpandEnv`, validação de `MCP_API_KEY` via `subtle.ConstantTimeCompare`, retorno de config JSON por tool em `AuthorizeToolExecution`, listagem segura em `ListIntegrations` e `CheckHealth`)
 - [ ] **TASK-1.3:** Criar `LocalAuditLogger` (`internal/infrastructure/localauth/audit_logger.go`) implementando `domain.AuditLogger` com structured logging (`log/slog`)
 - [ ] **TASK-1.4:** Criar testes unitários em `internal/infrastructure/localauth/authenticator_test.go` e validar com `go test ./internal/infrastructure/localauth/... -v`
